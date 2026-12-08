@@ -1,7 +1,8 @@
 # Release verification: build the npm tarball once, then sign two claims
 # about that exact file -- where it was built (SLSA provenance) and what is in
 # it (a CycloneDX SBOM of the runtime dependencies). Anyone can check both with
-# scripts/verify-release.sh. See RELEASE-VERIFICATION.md.
+# scripts/verify-release.sh, offline too, using the two signature bundles this
+# workflow ships next to the tarball. See RELEASE-VERIFICATION.md.
 #
 # Build and sign are separate jobs on purpose. Only `attest` can mint a signing
 # token, and it never checks out or runs the repository's code: it signs the
@@ -9,7 +10,7 @@
 #
 # Nothing here publishes to npm. Run it by hand (Actions > release-verification
 # > Run workflow) or by publishing a GitHub Release, which also attaches the
-# tarball and SBOM to that release.
+# tarball, the SBOM and both signature bundles to that release.
 name: release-verification
 on:
   workflow_dispatch:
@@ -50,7 +51,7 @@ jobs:
         run: npm sbom --sbom-format cyclonedx --omit dev > sbom.cdx.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
-          name: release
+          name: unsigned
           path: |
             ${{ steps.pack.outputs.tarball }}
             sbom.cdx.json
@@ -65,16 +66,34 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
         with:
-          name: release
+          name: unsigned
       - name: Sign build provenance for the tarball
+        id: provenance
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6  # v4.2.2
         with:
           subject-path: ${{ needs.build.outputs.tarball }}
       - name: Sign the SBOM to the same tarball
+        id: sbom
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6  # v4.2.2
         with:
           subject-path: ${{ needs.build.outputs.tarball }}
           sbom-path: sbom.cdx.json
+      - name: Keep both signature bundles for offline checks
+        env:
+          PROVENANCE_BUNDLE: ${{ steps.provenance.outputs.bundle-path }}
+          SBOM_BUNDLE: ${{ steps.sbom.outputs.bundle-path }}
+        run: |
+          cp "$PROVENANCE_BUNDLE" provenance.sigstore.json
+          cp "$SBOM_BUNDLE" sbom.sigstore.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: release
+          path: |
+            ${{ needs.build.outputs.tarball }}
+            sbom.cdx.json
+            provenance.sigstore.json
+            sbom.sigstore.json
+          if-no-files-found: error
 
   release-assets:
     if: github.event_name == 'release'
@@ -86,9 +105,11 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
         with:
           name: release
-      - name: Attach the tarball and SBOM to the release
+      - name: Attach the tarball, SBOM and signature bundles to the release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.event.release.tag_name }}
           TARBALL: ${{ needs.build.outputs.tarball }}
-        run: gh release upload "$TAG" "$TARBALL" sbom.cdx.json --repo "$GITHUB_REPOSITORY"
+        run: |
+          gh release upload "$TAG" "$TARBALL" sbom.cdx.json \
+            provenance.sigstore.json sbom.sigstore.json --repo "$GITHUB_REPOSITORY"
