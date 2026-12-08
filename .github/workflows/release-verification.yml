@@ -39,6 +39,7 @@ jobs:
         run: |
           npm run build
           npm test
+          node dist/selftest.js  # the repo's real checks; npm test matches no files yet
       - name: Pack the tarball
         id: pack
         run: |
