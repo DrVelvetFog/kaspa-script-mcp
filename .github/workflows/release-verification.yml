@@ -1,0 +1,94 @@
+# Release verification: build the npm tarball once, then sign two claims
+# about that exact file -- where it was built (SLSA provenance) and what is in
+# it (a CycloneDX SBOM of the runtime dependencies). Anyone can check both with
+# scripts/verify-release.sh. See RELEASE-VERIFICATION.md.
+#
+# Build and sign are separate jobs on purpose. Only `attest` can mint a signing
+# token, and it never checks out or runs the repository's code: it signs the
+# files `build` produced and nothing else.
+#
+# Nothing here publishes to npm. Run it by hand (Actions > release-verification
+# > Run workflow) or by publishing a GitHub Release, which also attaches the
+# tarball and SBOM to that release.
+name: release-verification
+on:
+  workflow_dispatch:
+  release:
+    types: [published]
+
+permissions: {}          # nothing by default; each job takes only what it needs
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      tarball: ${{ steps.pack.outputs.tarball }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+        with:
+          node-version: 22
+          package-manager-cache: false  # a release build installs fresh, never from a shared cache
+      - name: Install exactly what the lockfile says
+        run: npm ci
+      - name: Build and test
+        run: |
+          npm run build
+          npm test
+          node dist/selftest.js  # the repo's real checks; npm test matches no files yet
+      - name: Pack the tarball
+        id: pack
+        run: |
+          tarball=$(npm pack --json | jq -r '.[0].filename')
+          echo "tarball=$tarball" >> "$GITHUB_OUTPUT"
+          sha256sum "$tarball"
+      - name: SBOM of the runtime dependencies (npm's own generator)
+        run: npm sbom --sbom-format cyclonedx --omit dev > sbom.cdx.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: release
+          path: |
+            ${{ steps.pack.outputs.tarball }}
+            sbom.cdx.json
+          if-no-files-found: error
+
+  attest:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write      # lets this job's workflow identity sign
+      attestations: write  # stores the signed attestations on the repo
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: release
+      - name: Sign build provenance for the tarball
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6  # v4.2.2
+        with:
+          subject-path: ${{ needs.build.outputs.tarball }}
+      - name: Sign the SBOM to the same tarball
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6  # v4.2.2
+        with:
+          subject-path: ${{ needs.build.outputs.tarball }}
+          sbom-path: sbom.cdx.json
+
+  release-assets:
+    if: github.event_name == 'release'
+    needs: [build, attest]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write      # attach files to the release that triggered this run
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: release
+      - name: Attach the tarball and SBOM to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+          TARBALL: ${{ needs.build.outputs.tarball }}
+        run: gh release upload "$TAG" "$TARBALL" sbom.cdx.json --repo "$GITHUB_REPOSITORY"
